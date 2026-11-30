@@ -43,9 +43,18 @@ def build_topic_review(assignments, topic_terms, seed=42):
         if pd.isna(topic_id):
             raise ValueError('Each tuning assignment must have a topic_id.')
         ordered = group.sort_values('post_id', kind='stable')
-        sample_rows = rng.choice(len(ordered), size=min(3, len(ordered)), replace=False)
-        examples = ordered.iloc[sample_rows]['original_text'].fillna('').astype(str).tolist()
+        # Choose one post per known influencer first; fill any remaining slots
+        # with other posts only when fewer than three influencers are available.
+        shuffled = ordered.iloc[rng.permutation(len(ordered))]
+        known = shuffled.dropna(subset=['influencer_id'])
+        distinct_authors = known.drop_duplicates('influencer_id').head(3)
+        remaining = shuffled.loc[~shuffled['post_id'].isin(distinct_authors['post_id'])]
+        chosen = pd.concat([distinct_authors, remaining.head(3 - len(distinct_authors))])
+        examples = chosen['original_text'].fillna('').astype(str).tolist()
         influencer_count = int(group['influencer_id'].nunique())
+        author_counts = group['influencer_id'].dropna().value_counts()
+        known_author_posts = int(author_counts.sum())
+        exact_duplicate_posts = int(group['original_text'].fillna('').astype(str).duplicated(keep=False).sum())
         country_count = int(group['account_country_primary'].nunique())
         post_share = len(group) / totals['posts']
         influencer_share = influencer_count / totals['influencers'] if totals['influencers'] else np.nan
@@ -58,6 +67,10 @@ def build_topic_review(assignments, topic_terms, seed=42):
             'topic_status': 'outlier' if is_outlier else 'topic',
             'posts': len(group),
             'unique_influencers': influencer_count,
+            'posts_with_known_influencer': known_author_posts,
+            'largest_influencer_share_of_topic': float(author_counts.iloc[0] / len(group)) if len(author_counts) else np.nan,
+            'top_three_influencers_share_of_topic': float(author_counts.head(3).sum() / len(group)) if len(author_counts) else np.nan,
+            'posts_in_exact_duplicate_groups': exact_duplicate_posts,
             'unique_countries': country_count,
             'post_share_of_sample': post_share,
             'influencer_share_of_sample': influencer_share,
@@ -67,6 +80,7 @@ def build_topic_review(assignments, topic_terms, seed=42):
         }
         for index in range(3):
             row[f'random_post_{index + 1}'] = examples[index] if index < len(examples) else None
+            row[f'random_post_{index + 1}_influencer_id'] = chosen.iloc[index]['influencer_id'] if index < len(chosen) else None
         rows.append(row)
     return pd.DataFrame(rows).sort_values(
         ['topic_status', 'posts', 'topic_id'], ascending=[False, False, True], kind='stable'

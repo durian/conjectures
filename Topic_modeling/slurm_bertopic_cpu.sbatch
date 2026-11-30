@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # CPU stages: prepare, tune one configuration, or fit one selected configuration.
-# Required environment variable: BERTOPIC_STAGE=prepare|tune_prepare|tune|full
+# Required environment variable: BERTOPIC_STAGE=prepare|tune|full
 # Tuning arrays pass CONFIGURATION_INDEX through Slurm's array task id.
 #SBATCH --job-name=bertopic-posts
 #SBATCH --partition=lu48
@@ -34,7 +34,7 @@ if [[ -n "${BERTOPIC_CONFIG_PATH:-}" ]]; then
 fi
 
 if [[ -z "${BERTOPIC_STAGE:-}" ]]; then
-  echo 'Set BERTOPIC_STAGE to prepare, tune_prepare, tune, or full.' >&2
+  echo 'Set BERTOPIC_STAGE to prepare, tune, or full.' >&2
   exit 2
 fi
 
@@ -53,8 +53,6 @@ elif [[ "$BERTOPIC_STAGE" == 'full' ]]; then
   python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage full --configuration-name "$CONFIGURATION_NAME" "${CONFIG_ARGS[@]}"
 elif [[ "$BERTOPIC_STAGE" == 'prepare' ]]; then
   python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage prepare "${CONFIG_ARGS[@]}"
-elif [[ "$BERTOPIC_STAGE" == 'tune_prepare' ]]; then
-  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage tune_prepare "${CONFIG_ARGS[@]}"
 else
   echo "Unknown BERTOPIC_STAGE: $BERTOPIC_STAGE" >&2
   exit 2
