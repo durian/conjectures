@@ -2,3 +2,6 @@
 COSMOS_PRIVATE_SETUP.md
 .venv-bertopic/
 .ipynb_checkpoints/
+__pycache__/
+# Review tables contain original post text.
+topic_review.csv
