@@ -1,0 +1,17 @@
+# Dedicated COSMOS environment for the reproducible June-style BERTopic workflow.
+# It intentionally does not modify the established slogan-analysis environment.
+bertopic==0.17.4
+sentence-transformers==5.4.1
+hdbscan==0.8.42
+umap-learn==0.5.12
+scikit-learn==1.8.0
+pandas==3.0.2
+pyarrow==25.0.0
+numpy==2.2.6
+numba==0.61.2
+scipy>=1.11
+gensim>=4.3
+plotly>=6,<7
+ipykernel>=6.29
+jupyterlab>=4.2,<5
+tqdm>=4.66

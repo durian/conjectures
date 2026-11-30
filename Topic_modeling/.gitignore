@@ -1,0 +1,4 @@
+# Personal COSMOS paths and account settings stay local.
+COSMOS_PRIVATE_SETUP.md
+.venv-bertopic/
+.ipynb_checkpoints/
