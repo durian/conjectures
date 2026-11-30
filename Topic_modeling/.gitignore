@@ -4,5 +4,8 @@ cosmos_private.json
 .venv-bertopic/
 .ipynb_checkpoints/
 __pycache__/
+input/
+outputs/
+models/
 # Review tables contain original post text.
 topic_review.csv
