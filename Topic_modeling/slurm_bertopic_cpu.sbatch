@@ -28,6 +28,10 @@ export OPENBLAS_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
 export MKL_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
 export NUMEXPR_NUM_THREADS="${SLURM_CPUS_PER_TASK}"
 export PYTHONUNBUFFERED=1
+CONFIG_ARGS=()
+if [[ -n "${BERTOPIC_CONFIG_PATH:-}" ]]; then
+  CONFIG_ARGS=(--configuration-path "$BERTOPIC_CONFIG_PATH")
+fi
 
 if [[ -z "${BERTOPIC_STAGE:-}" ]]; then
   echo 'Set BERTOPIC_STAGE to prepare, tune_prepare, tune, or full.' >&2
@@ -40,17 +44,17 @@ if [[ "$BERTOPIC_STAGE" == 'tune' ]]; then
     echo 'Tuning requires CONFIGURATION_INDEX or a Slurm array task id.' >&2
     exit 2
   fi
-  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage tune --configuration-index "$CONFIGURATION_INDEX"
+  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage tune --configuration-index "$CONFIGURATION_INDEX" "${CONFIG_ARGS[@]}"
 elif [[ "$BERTOPIC_STAGE" == 'full' ]]; then
   if [[ -z "${CONFIGURATION_NAME:-}" ]]; then
     echo 'Full fitting requires CONFIGURATION_NAME, for example c2.' >&2
     exit 2
   fi
-  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage full --configuration-name "$CONFIGURATION_NAME"
+  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage full --configuration-name "$CONFIGURATION_NAME" "${CONFIG_ARGS[@]}"
 elif [[ "$BERTOPIC_STAGE" == 'prepare' ]]; then
-  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage prepare
+  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage prepare "${CONFIG_ARGS[@]}"
 elif [[ "$BERTOPIC_STAGE" == 'tune_prepare' ]]; then
-  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage tune_prepare
+  python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage tune_prepare "${CONFIG_ARGS[@]}"
 else
   echo "Unknown BERTOPIC_STAGE: $BERTOPIC_STAGE" >&2
   exit 2

@@ -25,4 +25,8 @@ WORKFLOW_HELPER_FOLDER="${WORKFLOW_HELPER_FOLDER:-$BERTOPIC_RUN_ROOT/workflow_he
 export TOKENIZERS_PARALLELISM=false
 export PYTHONUNBUFFERED=1
 
-python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage embed
+CONFIG_ARGS=()
+if [[ -n "${BERTOPIC_CONFIG_PATH:-}" ]]; then
+  CONFIG_ARGS=(--configuration-path "$BERTOPIC_CONFIG_PATH")
+fi
+python "$WORKFLOW_HELPER_FOLDER/run_bertopic_cosmos.py" --stage embed "${CONFIG_ARGS[@]}"

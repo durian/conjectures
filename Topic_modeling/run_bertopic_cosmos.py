@@ -12,19 +12,16 @@ import json
 import os
 import platform
 import re
-import shutil
 import sys
 import time
-from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from tqdm.auto import tqdm
 
 
-ENGINE_VERSION = 6
+ENGINE_VERSION = 7
 
 
 # This is the exact word-form pattern used by the slogan notebook before Gensim.
@@ -48,6 +45,24 @@ def file_sha256(path: Path) -> str:
         for block in iter(lambda: input_file.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
+
+
+def run_provenance(run_root: Path, evaluation: dict, include_sample: bool) -> dict:
+    """Identify the actual prepared posts, embeddings, sample, and evaluation."""
+    embedding_folder = run_root / "02_labse_post_embeddings"
+    vector_paths = sorted((embedding_folder / "vectors").glob("part-*.npy"))
+    if not vector_paths:
+        raise FileNotFoundError("No embedding shards found for provenance validation.")
+    result = {
+        "prepared_posts_sha256": file_sha256(run_root / "01_original_posts_for_bertopic.parquet"),
+        "embedding_index_sha256": file_sha256(embedding_folder / "embedding_index.parquet"),
+        "embedding_manifest_sha256": file_sha256(embedding_folder / "embedding_manifest.json"),
+        "embedding_shards_sha256": {path.name: file_sha256(path) for path in vector_paths},
+        "evaluation": evaluation,
+    }
+    if include_sample:
+        result["tuning_sample_sha256"] = file_sha256(tuning_sample_paths(run_root)[0])
+    return result
 
 
 def write_json(path: Path, payload: dict) -> None:
@@ -273,11 +288,15 @@ def embed_posts(run_root: Path, configuration: dict) -> None:
     vectors_folder.mkdir(exist_ok=True)
     index_frames: list[pd.DataFrame] = []
     texts = posts["original_text"].astype(str).tolist()
+    maximum_tokens = int(encoder.max_seq_length)
+    truncated_rows = 0
     started_at = time.monotonic()
 
     for shard_number, start_row in enumerate(range(0, len(posts), shard_rows)):
         end_row = min(start_row + shard_rows, len(posts))
         shard_texts = texts[start_row:end_row]
+        tokenized = encoder.tokenizer(shard_texts, truncation=False, padding=False, add_special_tokens=True)
+        truncated_rows += sum(len(token_ids) > maximum_tokens for token_ids in tokenized["input_ids"])
         vectors = encoder.encode(
             shard_texts,
             batch_size=batch_size,
@@ -307,6 +326,7 @@ def embed_posts(run_root: Path, configuration: dict) -> None:
             percent_complete=round(100 * end_row / len(posts), 2),
             elapsed_seconds=round(elapsed, 2),
             vectors_dimension=int(vectors.shape[1]),
+            posts_exceeding_model_token_limit=int(truncated_rows),
         )
 
     embedding_index = pd.concat(index_frames, ignore_index=True)
@@ -323,6 +343,8 @@ def embed_posts(run_root: Path, configuration: dict) -> None:
         "batch_size": batch_size,
         "shard_rows": shard_rows,
         "embedding_dimensions": int(vectors.shape[1]),
+        "model_max_tokens": maximum_tokens,
+        "posts_exceeding_model_token_limit": int(truncated_rows),
         "normalized_embeddings": True,
         "dtype": "float32",
         "embedding_norm_min": float(norms.min()),
@@ -337,11 +359,14 @@ def embed_posts(run_root: Path, configuration: dict) -> None:
     log("embedding_complete", output=str(output_folder), **manifest)
 
 
-def load_embeddings(run_root: Path) -> np.ndarray:
+def load_embeddings(run_root: Path, selected_rows: np.ndarray | None = None) -> np.ndarray:
     output_folder, index_path, manifest_path = embedding_paths(run_root)
     if not index_path.is_file() or not manifest_path.is_file():
         raise FileNotFoundError("Run the embedding stage first.")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    prepared_posts_path = run_root / "01_original_posts_for_bertopic.parquet"
+    if manifest.get("prepared_posts_sha256") != file_sha256(prepared_posts_path):
+        raise ValueError("Embedding manifest does not match the current prepared posts.")
     embedding_index = pd.read_parquet(index_path)
     expected_rows = int(manifest["rows"])
     if len(embedding_index) != expected_rows:
@@ -357,9 +382,19 @@ def load_embeddings(run_root: Path) -> np.ndarray:
     dimensions = {array.shape[1] for array in arrays if array.ndim == 2}
     if len(dimensions) != 1 or any(array.ndim != 2 for array in arrays):
         raise ValueError("Embedding shards do not have one consistent two-dimensional shape.")
-    vectors = np.concatenate(arrays, axis=0).astype(np.float32, copy=False)
-    if len(vectors) != expected_rows or vectors.shape[1] != int(manifest["embedding_dimensions"]):
+    if sum(len(array) for array in arrays) != expected_rows or next(iter(dimensions)) != int(manifest["embedding_dimensions"]):
         raise ValueError("Embedding arrays do not agree with the embedding manifest.")
+    if selected_rows is None:
+        return np.concatenate(arrays, axis=0).astype(np.float32, copy=False)
+    selected_rows = np.asarray(selected_rows, dtype=np.int64)
+    if selected_rows.ndim != 1 or np.any(selected_rows < 0) or np.any(selected_rows >= expected_rows):
+        raise ValueError("Selected embedding rows must be a one-dimensional array of valid indices.")
+    vectors = np.empty((len(selected_rows), int(manifest["embedding_dimensions"])), dtype=np.float32)
+    offset = 0
+    for array in arrays:
+        mask = (selected_rows >= offset) & (selected_rows < offset + len(array))
+        vectors[mask] = array[selected_rows[mask] - offset]
+        offset += len(array)
     return vectors
 
 
@@ -382,6 +417,8 @@ def build_tuning_sample(posts: pd.DataFrame, requested_rows: int, random_seed: i
     working["posted_month"] = pd.to_datetime(working["posted_date"], errors="coerce").dt.to_period("M").astype("string").fillna("<missing>")
     group_columns = [aliases[column] for column in strata_columns]
     strata = working.groupby(group_columns, dropna=False, sort=True).size().rename("available_rows").reset_index()
+    if (strata["available_rows"] < int(minimum_rows_per_stratum)).any():
+        raise ValueError("The minimum rows per stratum exceeds the available posts in at least one stratum.")
     target_rows = min(int(requested_rows), len(working))
     minimum_total = len(strata) * int(minimum_rows_per_stratum)
     if requested_rows < 1 or minimum_rows_per_stratum < 1 or minimum_total > target_rows:
@@ -418,7 +455,7 @@ def prepare_tuning_sample(run_root: Path, configuration_payload: dict) -> None:
     posts = load_analysis_posts(run_root)
     tuning = configuration_payload["tuning"]
     sample_path, strata_path, manifest_path = tuning_sample_paths(run_root)
-    expected = {"source_rows": len(posts), "sample_rows_requested": int(tuning["sample_rows"]), "strata_columns": list(tuning["strata_columns"]), "minimum_rows_per_stratum": int(tuning["minimum_rows_per_stratum"]), "random_seed": int(tuning["random_seed"])}
+    expected = {"source_rows": len(posts), "prepared_posts_sha256": file_sha256(run_root / "01_original_posts_for_bertopic.parquet"), "sample_rows_requested": int(tuning["sample_rows"]), "strata_columns": list(tuning["strata_columns"]), "minimum_rows_per_stratum": int(tuning["minimum_rows_per_stratum"]), "random_seed": int(tuning["random_seed"])}
     if all(path.is_file() for path in [sample_path, strata_path, manifest_path]):
         existing = json.loads(manifest_path.read_text(encoding="utf-8"))
         if any(existing.get(key) != value for key, value in expected.items()):
@@ -443,6 +480,7 @@ def load_tuning_sample(run_root: Path, configuration_payload: dict) -> pd.DataFr
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     tuning = configuration_payload["tuning"]
     expected = {"sample_rows_requested": int(tuning["sample_rows"]), "strata_columns": list(tuning["strata_columns"]), "minimum_rows_per_stratum": int(tuning["minimum_rows_per_stratum"]), "random_seed": int(tuning["random_seed"])}
+    expected["prepared_posts_sha256"] = file_sha256(run_root / "01_original_posts_for_bertopic.parquet")
     if any(manifest.get(key) != value for key, value in expected.items()) or len(sample) != manifest["sample_rows_actual"]:
         raise RuntimeError("The fixed tuning base does not match the current notebook configuration.")
     if sample["analysis_row_number"].duplicated().any() or _sample_checksum(sample) != manifest["sample_post_id_sha256"]:
@@ -515,7 +553,7 @@ def calculate_metrics(model, documents: list[str], vectors: np.ndarray, topics: 
     """
     from gensim.corpora import Dictionary
     from gensim.models.coherencemodel import CoherenceModel
-    from sklearn.metrics import silhouette_samples, silhouette_score
+    from sklearn.metrics import silhouette_samples
 
     evaluation_rows = deterministic_evaluation_rows(
         topics,
@@ -537,8 +575,8 @@ def calculate_metrics(model, documents: list[str], vectors: np.ndarray, topics: 
     overall_silhouette = np.nan
     per_topic_silhouette: dict[int, float] = {}
     if len(silhouette_vectors) >= 2 and len(silhouette_topic_ids) >= 2:
-        overall_silhouette = float(silhouette_score(silhouette_vectors, silhouette_topics, metric="cosine"))
         sample_scores = silhouette_samples(silhouette_vectors, silhouette_topics, metric="cosine")
+        overall_silhouette = float(sample_scores.mean())
         for topic_id in silhouette_topic_ids:
             per_topic_silhouette[topic_id] = float(sample_scores[silhouette_topics == topic_id].mean())
 
@@ -644,17 +682,33 @@ def write_standard_bertopic_figures(model, documents: list[str], vectors: np.nda
     if document_map_rows >= 2:
         rng = np.random.default_rng(int(configuration["random_seed"]))
         selected_rows = np.sort(rng.choice(len(documents), size=document_map_rows, replace=False))
-        selected_documents = [documents[row] for row in selected_rows]
         selected_topics = topics[selected_rows].tolist()
-        selected_reduced_embeddings = model.umap_model.transform(vectors[selected_rows])
+        def document_map():
+            from umap import UMAP
+            import plotly.express as px
+            selected_reduced_embeddings = UMAP(
+                n_components=2,
+                metric="cosine",
+                random_state=int(configuration["random_seed"]),
+                n_jobs=1,
+            ).fit_transform(vectors[selected_rows])
+            map_data = pd.DataFrame({
+                "x": selected_reduced_embeddings[:, 0],
+                "y": selected_reduced_embeddings[:, 1],
+                "topic": ["Unassigned (-1)" if topic == -1 else f"Topic {topic}" for topic in selected_topics],
+            })
+            figure = px.scatter(
+                map_data, x="x", y="y", color="topic", opacity=0.65,
+                labels={"x": "UMAP dimension 1", "y": "UMAP dimension 2", "topic": "Topic"},
+                title=f"Document map · {len(map_data):,} sampled posts (2D visualization)",
+                color_discrete_map={"Unassigned (-1)": "#9ca3af"},
+            )
+            figure.update_traces(marker={"size": 5})
+            figure.update_layout(template="plotly_white", legend_title_text="Topic")
+            return figure
         save_figure(
             "document_map_sample",
-            lambda: model.visualize_documents(
-                selected_documents,
-                topics=selected_topics,
-                reduced_embeddings=selected_reduced_embeddings,
-                hide_document_hover=True,
-            ),
+            document_map,
         )
     else:
         statuses["document_map_sample"] = {"status": "not_applicable", "reason": "fewer_than_two_documents"}
@@ -671,9 +725,22 @@ def write_standard_bertopic_figures(model, documents: list[str], vectors: np.nda
     return statuses
 
 
-def save_model_outputs(model, posts: pd.DataFrame, topics: np.ndarray, probabilities, vectors: np.ndarray, output_folder: Path, configuration: dict, evaluation: dict, scope: str, save_model_artifact: bool = True, save_figures: bool = True) -> dict:
+def probability_of_assigned_topic(probabilities, topics: np.ndarray, topic_reduction=None) -> np.ndarray:
+    """Return one-dimensional original membership strengths when unambiguous."""
+    values = np.full(len(topics), np.nan, dtype=float)
+    if probabilities is None or topic_reduction is not None:
+        return values
+    source = np.asarray(probabilities)
+    if source.ndim != 1 or len(source) != len(topics):
+        return values
+    mask = topics != -1
+    values[mask] = source[mask]
+    return values
+
+
+def save_model_outputs(model, posts: pd.DataFrame, topics: np.ndarray, probabilities, vectors: np.ndarray, output_folder: Path, configuration: dict, evaluation: dict, scope: str, provenance: dict, save_model_artifact: bool = True, save_figures: bool = True) -> dict:
     output_folder.mkdir(parents=True, exist_ok=True)
-    assigned_probability = probability_of_assigned_topic(probabilities, topics)
+    assigned_probability = probability_of_assigned_topic(probabilities, topics, configuration.get("nr_topics"))
     assignment_columns = [
         "analysis_row_number", "post_id", "platform", "influencer_id", "influencer_name",
         "account_id", "account_country_primary", "posted_date", "original_text",
@@ -704,7 +771,7 @@ def save_model_outputs(model, posts: pd.DataFrame, topics: np.ndarray, probabili
     write_parquet(topic_terms, output_folder / "topic_terms.parquet")
 
     representatives = (
-        assignments.loc[assignments["topic_id"].ne(-1)]
+        assignments.loc[assignments["topic_id"].ne(-1) & assignments["topic_probability"].notna()]
         .sort_values(["topic_id", "topic_probability"], ascending=[True, False])
         .groupby("topic_id", as_index=False, group_keys=False)
         .head(10)
@@ -716,7 +783,7 @@ def save_model_outputs(model, posts: pd.DataFrame, topics: np.ndarray, probabili
     assignment_dates = assignments.copy()
     assignment_dates["posted_date"] = pd.to_datetime(assignment_dates["posted_date"], errors="coerce")
     assignment_dates = assignment_dates.loc[assignment_dates["topic_id"].ne(-1) & assignment_dates["posted_date"].notna()].copy()
-    assignment_dates["posted_week"] = assignment_dates["posted_date"].dt.to_period("W-MON").dt.start_time
+    assignment_dates["posted_week"] = assignment_dates["posted_date"].dt.to_period("W-SUN").dt.start_time
     weekly = assignment_dates.groupby(["posted_week", "topic_id"], as_index=False).agg(
         posts=("post_id", "nunique"),
         unique_influencers=("influencer_id", "nunique"),
@@ -725,7 +792,8 @@ def save_model_outputs(model, posts: pd.DataFrame, topics: np.ndarray, probabili
     )
     write_parquet(weekly, output_folder / "topic_weekly_trajectories.parquet")
 
-    topic_country = assignment_dates.groupby(["topic_id", "account_country_primary"], as_index=False).agg(
+    country_assignments = assignments.loc[assignments["topic_id"].ne(-1)].copy()
+    topic_country = country_assignments.groupby(["topic_id", "account_country_primary"], as_index=False).agg(
         posts=("post_id", "nunique"),
         unique_influencers=("influencer_id", "nunique"),
         unique_accounts=("account_id", "nunique"),
@@ -806,8 +874,10 @@ def save_model_outputs(model, posts: pd.DataFrame, topics: np.ndarray, probabili
         "created_at": utc_now(),
         "scope": scope,
         "configuration": configuration,
+        "provenance": provenance,
         "rows": int(len(posts)),
         "outlier_rows": int((topics == -1).sum()),
+        "representative_selection_status": "membership_strength_available" if np.isfinite(assigned_probability).any() else "membership_strength_unavailable",
         "topic_count_excluding_outlier": int((topic_info["Topic"] != -1).sum()),
         "outputs": {
             "assignments": "topic_assignments.parquet",
@@ -844,9 +914,6 @@ def load_labse_for_topic_representation(configuration: dict):
 
 def run_tuning_configuration(run_root: Path, configuration_payload: dict, configuration_name: str) -> None:
     posts = load_analysis_posts(run_root)
-    vectors = load_embeddings(run_root)
-    if len(posts) != len(vectors):
-        raise ValueError("Prepared post and embedding row counts differ.")
     configurations = configuration_payload["configurations"]
     if configuration_name not in configurations:
         raise ValueError(f"Unknown configuration: {configuration_name}. Available: {sorted(configurations)}")
@@ -855,17 +922,18 @@ def run_tuning_configuration(run_root: Path, configuration_payload: dict, config
     if sample_rows.min() < 0 or sample_rows.max() >= len(posts):
         raise RuntimeError("Fixed tuning sample contains an invalid analysis row number.")
     sample_posts = posts.iloc[sample_rows].reset_index(drop=True)
-    sample_vectors = vectors[sample_rows]
+    sample_vectors = load_embeddings(run_root, selected_rows=sample_rows)
     model_configuration = {**configuration_payload["model_defaults"], **configurations[configuration_name]}
     model_configuration["labse_model_name"] = configuration_payload["embedding"]["model_name"]
     model_configuration["labse_cache_folder"] = configuration_payload["embedding"]["cache_folder"]
     model_configuration["hdbscan_core_dist_n_jobs"] = int(os.getenv("SLURM_CPUS_PER_TASK", "1"))
     model_configuration["run_topics_over_time"] = False
+    provenance = run_provenance(run_root, configuration_payload["evaluation"], include_sample=True)
     output_folder = run_root / "03_tuning" / configuration_name
     existing_manifest_path = output_folder / "run_manifest.json"
     if existing_manifest_path.is_file():
         existing = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
-        if existing.get("engine_version") == ENGINE_VERSION and existing.get("configuration") == model_configuration:
+        if existing.get("engine_version") == ENGINE_VERSION and existing.get("configuration") == model_configuration and existing.get("provenance") == provenance:
             log("tuning_skipped_existing_compatible_output", configuration=configuration_name, output=str(output_folder))
             return
         raise RuntimeError(
@@ -884,11 +952,12 @@ def run_tuning_configuration(run_root: Path, configuration_payload: dict, config
         output_folder=output_folder,
         configuration=model_configuration,
         evaluation=configuration_payload["evaluation"],
+        provenance=provenance,
         scope="fixed influencer-country-month stratified tuning sample",
         save_model_artifact=False,
         save_figures=False,
     )
-    log("tuning_configuration_complete", configuration=configuration_name, **manifest)
+    log("tuning_configuration_complete", configuration_name=configuration_name, **manifest)
 
 
 
@@ -904,11 +973,12 @@ def fit_full_configuration(run_root: Path, configuration_payload: dict, configur
     model_configuration["labse_model_name"] = configuration_payload["embedding"]["model_name"]
     model_configuration["labse_cache_folder"] = configuration_payload["embedding"]["cache_folder"]
     model_configuration["hdbscan_core_dist_n_jobs"] = int(os.getenv("SLURM_CPUS_PER_TASK", "1"))
+    provenance = run_provenance(run_root, configuration_payload["evaluation"], include_sample=False)
     output_folder = run_root / "04_full_model" / configuration_name
     existing_manifest_path = output_folder / "run_manifest.json"
     if existing_manifest_path.is_file():
         existing = json.loads(existing_manifest_path.read_text(encoding="utf-8"))
-        if existing.get("engine_version") == ENGINE_VERSION and existing.get("configuration") == model_configuration:
+        if existing.get("engine_version") == ENGINE_VERSION and existing.get("configuration") == model_configuration and existing.get("provenance") == provenance:
             log("full_fit_skipped_existing_compatible_output", configuration=configuration_name, output=str(output_folder))
             return
         raise RuntimeError(
@@ -928,9 +998,10 @@ def fit_full_configuration(run_root: Path, configuration_payload: dict, configur
         output_folder=output_folder,
         configuration=model_configuration,
         evaluation=configuration_payload["evaluation"],
+        provenance=provenance,
         scope="full original-post corpus",
     )
-    log("full_fit_complete", configuration=configuration_name, **manifest)
+    log("full_fit_complete", configuration_name=configuration_name, **manifest)
 
 
 def resolve_configuration_name(arguments: argparse.Namespace, configuration: dict) -> str:
