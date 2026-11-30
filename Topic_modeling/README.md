@@ -15,7 +15,7 @@ module load Python/3.11.5
 python -m venv .venv-bertopic
 source .venv-bertopic/bin/activate
 python -m pip install -r requirements-cosmos-bertopic.txt
-python -m ipykernel install --user --name full-post-bertopic --display-name "Python 3.11 (full-post BERTopic)"
+python install_cosmos_bertopic_kernel.py
 jupyter lab
 ```
 
