@@ -1,5 +1,6 @@
 # Personal COSMOS paths and account settings stay local.
 COSMOS_PRIVATE_SETUP.md
+cosmos_private.json
 .venv-bertopic/
 .ipynb_checkpoints/
 __pycache__/
