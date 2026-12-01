@@ -9,3 +9,5 @@ outputs/
 models/
 # Review tables contain original post text.
 topic_review.csv
+
+.bertopic_workflow_paths.json
